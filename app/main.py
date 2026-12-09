@@ -1,9 +1,19 @@
-from fastapi import FastAPI, HTTPException, Depends
-from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy.orm import Session
+from contextlib import asynccontextmanager
+from time import perf_counter
 
-from app.database import get_db
-from app.model import AddressModel, ItemModel, OrderModel, UserModel
+from fastapi import Depends, FastAPI, Request
+from fastapi.security import OAuth2PasswordRequestForm
+
+from app.database import database
+from app.dependencies import (
+    get_address_service,
+    get_auth_service,
+    get_item_service,
+    get_order_service,
+    get_user_service,
+)
+from app.logging_config import configure_logging, get_logger
+from app.model import UserModel
 from app.schemas import (
     AddressCreate,
     AddressResponse,
@@ -11,62 +21,74 @@ from app.schemas import (
     ItemResponse,
     OrderCreate,
     OrderResponse,
+    TokenResponse,
     UserCreate,
     UserResponse,
-    TokenResponse,
 )
-from app.security import (
-    create_access_token,
-    get_current_user,
-    hash_password,
-    verify_password,
+from app.security import get_current_user
+from app.services import (
+    AddressService,
+    AuthService,
+    ItemService,
+    OrderService,
+    UserService,
 )
 
-app = FastAPI()
+configure_logging()
+logger = get_logger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    database.create_tables()
+    logger.info("API started")
+    yield
+    logger.info("API stopped")
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    started_at = perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception(
+            "Request failed method=%s path=%s",
+            request.method,
+            request.url.path,
+        )
+        raise
+
+    duration_ms = (perf_counter() - started_at) * 1000
+    logger.info(
+        "Request completed method=%s path=%s status_code=%s duration_ms=%.2f",
+        request.method,
+        request.url.path,
+        response.status_code,
+        duration_ms,
+    )
+    return response
 
 
 @app.post("/auth/register", response_model=UserResponse)
-def register_user(user: UserCreate, db: Session = Depends(get_db)):
-    if not user.password:
-        raise HTTPException(status_code=400, detail="Password is required")
-
-    existing = db.query(UserModel).filter(
-        (UserModel.username == user.username) | (UserModel.email == user.email)
-    ).first()
-    if existing:
-        raise HTTPException(status_code=409, detail="Username or email already exists")
-
-    new_user = UserModel(
-        username=user.username,
-        email=user.email,
-        age=user.age,
-        hashed_password=hash_password(user.password),
-    )
-    db.add(new_user)
-    db.commit()
-    db.refresh(new_user)
-    return new_user
+def register_user(
+    user: UserCreate,
+    service: UserService = Depends(get_user_service),
+):
+    return service.register(user.model_dump())
 
 
 @app.post("/auth/login", response_model=TokenResponse)
 def login(
     form_data: OAuth2PasswordRequestForm = Depends(),
-    db: Session = Depends(get_db),
+    service: AuthService = Depends(get_auth_service),
 ):
-    user = db.query(UserModel).filter(UserModel.email == form_data.username).first()
-    if not user or not user.hashed_password:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid email or password",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    if not verify_password(form_data.password, user.hashed_password):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid email or password",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    return TokenResponse(access_token=create_access_token(user.email))
+    return TokenResponse(
+        access_token=service.login(form_data.username, form_data.password)
+    )
 
 
 @app.get("/auth/me", response_model=UserResponse)
@@ -74,322 +96,160 @@ def get_me(current_user: UserModel = Depends(get_current_user)):
     return current_user
 
 
-
 @app.post("/users", response_model=UserResponse)
 def create_user(
     user: UserCreate,
-    db: Session = Depends(get_db),
+    service: UserService = Depends(get_user_service),
     current_user: UserModel = Depends(get_current_user),
 ):
-
-    user_data = user.model_dump(exclude={"password"})
-    if user.password:
-        user_data["hashed_password"] = hash_password(user.password)
-    new_user = UserModel(**user_data)
-
-    db.add(new_user)
-    db.commit()
-    db.refresh(new_user)
-
-    return new_user
+    return service.create_user(user.model_dump())
 
 
 @app.post("/orders", response_model=OrderResponse)
 def create_order(
     order: OrderCreate,
-    db: Session = Depends(get_db),
+    service: OrderService = Depends(get_order_service),
     current_user: UserModel = Depends(get_current_user),
 ):
-
-    new_order = OrderModel(**order.model_dump())
-
-    db.add(new_order)
-    db.commit()
-    db.refresh(new_order)
-
-    return new_order
+    return service.create(order.model_dump())
 
 
 @app.post("/items", response_model=ItemResponse)
 def create_item(
     item: ItemCreate,
-    db: Session = Depends(get_db),
+    service: ItemService = Depends(get_item_service),
     current_user: UserModel = Depends(get_current_user),
 ):
-
-    new_item = ItemModel(**item.model_dump())
-
-    db.add(new_item)
-    db.commit()
-    db.refresh(new_item)
-
-    return new_item
+    return service.create(item.model_dump())
 
 
 @app.post("/addresses", response_model=AddressResponse)
 def create_address(
     address: AddressCreate,
-    db: Session = Depends(get_db),
+    service: AddressService = Depends(get_address_service),
     current_user: UserModel = Depends(get_current_user),
 ):
-
-    new_address = AddressModel(**address.model_dump())
-
-    db.add(new_address)
-    db.commit()
-    db.refresh(new_address)
-
-    return new_address
-
-
+    return service.create(address.model_dump())
 
 
 @app.get("/users", response_model=list[UserResponse])
-def get_users(db: Session = Depends(get_db)):
-
-    return db.query(UserModel).all()
+def get_users(service: UserService = Depends(get_user_service)):
+    return service.list()
 
 
 @app.get("/orders", response_model=list[OrderResponse])
-def get_orders(db: Session = Depends(get_db)):
-
-    return db.query(OrderModel).all()
+def get_orders(service: OrderService = Depends(get_order_service)):
+    return service.list()
 
 
 @app.get("/items", response_model=list[ItemResponse])
-def get_items(db: Session = Depends(get_db)):
-
-    return db.query(ItemModel).all()
+def get_items(service: ItemService = Depends(get_item_service)):
+    return service.list()
 
 
 @app.get("/addresses", response_model=list[AddressResponse])
-def get_addresses(db: Session = Depends(get_db)):
-
-    return db.query(AddressModel).all()
+def get_addresses(service: AddressService = Depends(get_address_service)):
+    return service.list()
 
 
 @app.get("/users/{user_id}", response_model=UserResponse)
-def get_user(user_id: int, db: Session = Depends(get_db)):
-
-    user = db.query(UserModel).filter(UserModel.user_id == user_id).first()
-
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-
-    return user
+def get_user(user_id: int, service: UserService = Depends(get_user_service)):
+    return service.get(user_id)
 
 
 @app.get("/orders/{order_id}", response_model=OrderResponse)
-def get_order(order_id: int, db: Session = Depends(get_db)):
-
-    order = db.query(OrderModel).filter(OrderModel.order_id == order_id).first()
-
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
-
-    return order
+def get_order(order_id: int, service: OrderService = Depends(get_order_service)):
+    return service.get(order_id)
 
 
 @app.get("/items/{item_id}", response_model=ItemResponse)
-def get_item(item_id: int, db: Session = Depends(get_db)):
-
-    item = db.query(ItemModel).filter(
-        ItemModel.item_id == item_id
-    ).first()
-
-    if not item:
-        raise HTTPException(status_code=404, detail="Item not found")
-
-    return item
+def get_item(item_id: int, service: ItemService = Depends(get_item_service)):
+    return service.get(item_id)
 
 
 @app.get("/addresses/{address_id}", response_model=AddressResponse)
-def get_address(address_id: int, db: Session = Depends(get_db)):
-
-    address = db.query(AddressModel).filter(
-        AddressModel.address_id == address_id
-    ).first()
-
-    if not address:
-        raise HTTPException(status_code=404, detail="Address not found")
-
-    return address
-
+def get_address(
+    address_id: int,
+    service: AddressService = Depends(get_address_service),
+):
+    return service.get(address_id)
 
 
 @app.put("/users/{user_id}", response_model=UserResponse)
 def update_user(
     user_id: int,
     user: UserCreate,
-    db: Session = Depends(get_db),
+    service: UserService = Depends(get_user_service),
     current_user: UserModel = Depends(get_current_user),
 ):
-
-    db_user = db.query(UserModel).filter(
-        UserModel.user_id == user_id
-    ).first()
-
-    if not db_user:
-        raise HTTPException(status_code=404, detail="User not found")
-
-    for key, value in user.model_dump(exclude={"password"}).items():
-        setattr(db_user, key, value)
-    if user.password:
-        db_user.hashed_password = hash_password(user.password)
-
-    db.commit()
-    db.refresh(db_user)
-
-    return db_user
+    return service.update_user(user_id, user.model_dump())
 
 
 @app.put("/orders/{order_id}", response_model=OrderResponse)
 def update_order(
     order_id: int,
     order: OrderCreate,
-    db: Session = Depends(get_db),
+    service: OrderService = Depends(get_order_service),
     current_user: UserModel = Depends(get_current_user),
 ):
-
-    db_order = db.query(OrderModel).filter(
-        OrderModel.order_id == order_id
-    ).first()
-
-    if not db_order:
-        raise HTTPException(status_code=404, detail="Order not found")
-
-    for key, value in order.model_dump().items():
-        setattr(db_order, key, value)
-
-    db.commit()
-    db.refresh(db_order)
-
-    return db_order
+    return service.update(order_id, order.model_dump())
 
 
 @app.put("/items/{item_id}", response_model=ItemResponse)
 def update_item(
     item_id: int,
     item: ItemCreate,
-    db: Session = Depends(get_db),
+    service: ItemService = Depends(get_item_service),
     current_user: UserModel = Depends(get_current_user),
 ):
-
-    db_item = db.query(ItemModel).filter(
-        ItemModel.item_id == item_id
-    ).first()
-
-    if not db_item:
-        raise HTTPException(status_code=404, detail="Item not found")
-
-    for key, value in item.model_dump().items():
-        setattr(db_item, key, value)
-
-    db.commit()
-    db.refresh(db_item)
-
-    return db_item
+    return service.update(item_id, item.model_dump())
 
 
 @app.put("/addresses/{address_id}", response_model=AddressResponse)
 def update_address(
     address_id: int,
     address: AddressCreate,
-    db: Session = Depends(get_db),
+    service: AddressService = Depends(get_address_service),
     current_user: UserModel = Depends(get_current_user),
 ):
-
-    db_address = db.query(AddressModel).filter(
-        AddressModel.address_id == address_id
-    ).first()
-
-    if not db_address:
-        raise HTTPException(status_code=404, detail="Address not found")
-
-    for key, value in address.model_dump().items():
-        setattr(db_address, key, value)
-
-    db.commit()
-    db.refresh(db_address)
-
-    return db_address
+    return service.update(address_id, address.model_dump())
 
 
 @app.delete("/users/{user_id}")
 def delete_user(
     user_id: int,
-    db: Session = Depends(get_db),
+    service: UserService = Depends(get_user_service),
     current_user: UserModel = Depends(get_current_user),
 ):
-
-    user = db.query(UserModel).filter(
-        UserModel.user_id == user_id
-    ).first()
-
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-
-    db.delete(user)
-    db.commit()
-
+    service.delete(user_id)
     return {"message": "User deleted successfully"}
 
 
 @app.delete("/orders/{order_id}")
 def delete_order(
     order_id: int,
-    db: Session = Depends(get_db),
+    service: OrderService = Depends(get_order_service),
     current_user: UserModel = Depends(get_current_user),
 ):
-
-    order = db.query(OrderModel).filter(
-        OrderModel.order_id == order_id
-    ).first()
-
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
-
-    db.delete(order)
-    db.commit()
-
+    service.delete(order_id)
     return {"message": "Order deleted successfully"}
 
 
 @app.delete("/items/{item_id}")
 def delete_item(
     item_id: int,
-    db: Session = Depends(get_db),
+    service: ItemService = Depends(get_item_service),
     current_user: UserModel = Depends(get_current_user),
 ):
-
-    item = db.query(ItemModel).filter(
-        ItemModel.item_id == item_id
-    ).first()
-
-    if not item:
-        raise HTTPException(status_code=404, detail="Item not found")
-
-    db.delete(item)
-    db.commit()
-
+    service.delete(item_id)
     return {"message": "Item deleted successfully"}
 
 
 @app.delete("/addresses/{address_id}")
 def delete_address(
     address_id: int,
-    db: Session = Depends(get_db),
+    service: AddressService = Depends(get_address_service),
     current_user: UserModel = Depends(get_current_user),
 ):
-
-    address = db.query(AddressModel).filter(
-        AddressModel.address_id == address_id
-    ).first()
-
-    if not address:
-        raise HTTPException(status_code=404, detail="Address not found")
-
-    db.delete(address)
-    db.commit()
-
+    service.delete(address_id)
     return {"message": "Address deleted successfully"}

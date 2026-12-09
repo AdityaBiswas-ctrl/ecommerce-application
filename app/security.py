@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.database import get_db
 from app.model import UserModel
+from app.repositories import UserRepository
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
@@ -54,7 +55,7 @@ def get_current_user(
     except jwt.PyJWTError:
         raise credentials_exception
 
-    user = db.query(UserModel).filter(UserModel.email == email).first()
+    user = UserRepository(db).get_by_email(email)
     if not user:
         raise credentials_exception
     return user

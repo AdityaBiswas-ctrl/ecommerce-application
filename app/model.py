@@ -1,7 +1,7 @@
 from sqlalchemy import Column, Float, ForeignKey, Integer, String
 from sqlalchemy.orm import relationship
 
-from app.database import Base, engine
+from app.database import Base
 
 
 class UserModel(Base):
@@ -48,6 +48,3 @@ class AddressModel(Base):
     pincode = Column(Integer, nullable=False)
     user_id = Column(Integer, ForeignKey("users.user_id"))
     user = relationship("UserModel", back_populates="addresses")
-
-
-Base.metadata.create_all(bind=engine)
